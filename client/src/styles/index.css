@@ -536,3 +536,68 @@ body {
   background-color: var(--border-color);
   color: var(--text-primary);
 }
+
+/* Kernel status */
+.kernel-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  background-color: var(--bg-secondary);
+  border-radius: var(--radius);
+  font-size: 12px;
+}
+
+.kernel-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: var(--text-muted);
+}
+
+.kernel-ready .kernel-dot {
+  background-color: #28a745;
+  animation: pulse 2s infinite;
+}
+
+.kernel-starting .kernel-dot,
+.kernel-restarting .kernel-dot {
+  background-color: #ffc107;
+  animation: pulse 1s infinite;
+}
+
+.kernel-error .kernel-dot {
+  background-color: #dc3545;
+}
+
+.kernel-stopped .kernel-dot {
+  background-color: var(--text-muted);
+}
+
+@keyframes pulse {
+  0% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.kernel-text {
+  color: var(--text-secondary);
+}
+
+.variables-info {
+  padding: 4px 12px;
+  background-color: var(--bg-secondary);
+  border-radius: var(--radius);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.var-count {
+  font-weight: 500;
+}

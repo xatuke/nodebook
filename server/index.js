@@ -3,12 +3,12 @@ const cors = require('cors');
 const fs = require('fs').promises;
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
-const { VM } = require('vm2');
 const WebSocket = require('ws');
 const http = require('http');
 const { spawn } = require('child_process');
 const { exec } = require('child_process');
 const { promisify } = require('util');
+const NotebookKernel = require('./kernel');
 
 const execAsync = promisify(exec);
 const app = express();
@@ -31,6 +31,9 @@ Promise.all([
 
 // WebSocket connections for real-time updates
 const clients = new Map();
+
+// Notebook kernels
+const kernels = new Map();
 
 wss.on('connection', (ws) => {
   const clientId = uuidv4();
@@ -189,8 +192,72 @@ app.delete('/api/notebooks/:id', async (req, res) => {
       console.error('Error cleaning up notebook modules:', error);
     }
     
+    // Destroy kernel if exists
+    if (kernels.has(req.params.id)) {
+      kernels.get(req.params.id).destroy();
+      kernels.delete(req.params.id);
+    }
+    
     broadcast({ type: 'notebook_deleted', id: req.params.id });
     res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Start kernel for notebook
+app.post('/api/notebooks/:id/kernel/start', async (req, res) => {
+  try {
+    const notebookId = req.params.id;
+    
+    // Initialize notebook environment if needed
+    await initializeNotebookEnvironment(notebookId);
+    
+    // Create kernel if it doesn't exist
+    if (!kernels.has(notebookId)) {
+      const modulePath = getNotebookModulePath(notebookId);
+      const kernel = new NotebookKernel(notebookId, modulePath);
+      kernels.set(notebookId, kernel);
+    }
+    
+    res.json({ status: 'started' });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Restart kernel
+app.post('/api/notebooks/:id/kernel/restart', async (req, res) => {
+  try {
+    const notebookId = req.params.id;
+    
+    if (kernels.has(notebookId)) {
+      kernels.get(notebookId).restart();
+    } else {
+      // Create new kernel
+      const modulePath = getNotebookModulePath(notebookId);
+      const kernel = new NotebookKernel(notebookId, modulePath);
+      kernels.set(notebookId, kernel);
+    }
+    
+    broadcast({ type: 'kernel_restarted', notebookId });
+    res.json({ status: 'restarted' });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Stop kernel
+app.post('/api/notebooks/:id/kernel/stop', async (req, res) => {
+  try {
+    const notebookId = req.params.id;
+    
+    if (kernels.has(notebookId)) {
+      kernels.get(notebookId).destroy();
+      kernels.delete(notebookId);
+    }
+    
+    res.json({ status: 'stopped' });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -328,224 +395,51 @@ app.post('/api/execute', async (req, res) => {
         });
       }
     } else {
-      // Regular code execution
-      const modulePath = getNotebookModulePath(notebookId);
+      // Regular code execution using kernel
       
-      // Create a custom require function for the notebook
-      const customRequire = (moduleName) => {
-        try {
-          // First try to load from notebook's node_modules
-          return require(require.resolve(moduleName, { paths: [modulePath] }));
-        } catch {
-          // Fall back to global require
-          return require(moduleName);
-        }
-      };
+      // Ensure kernel exists
+      if (!kernels.has(notebookId)) {
+        const modulePath = getNotebookModulePath(notebookId);
+        const kernel = new NotebookKernel(notebookId, modulePath);
+        kernels.set(notebookId, kernel);
+      }
       
-      // Check if code uses ES6 modules
-      const usesESModules = /\b(import|export)\s+(?:(?:\{[^}]*\}|\*|\w+)(?:\s*,\s*)?)*\s*(?:from\s+)?/.test(code);
+      const kernel = kernels.get(notebookId);
       
-      if (usesESModules) {
-        // For ES6 modules, we need to transform the code
-        try {
-          // Transform ES6 imports to CommonJS
-          let transformedCode = code;
-          
-          // Handle import statements
-          transformedCode = transformedCode.replace(
-            /import\s+(?:(\{[^}]*\})|(\*\s+as\s+\w+)|(\w+))\s+from\s+['"]([^'"]+)['"]/g,
-            (match, namedImports, namespaceImport, defaultImport, moduleName) => {
-              if (namedImports) {
-                return `const ${namedImports} = require('${moduleName}')`;
-              } else if (namespaceImport) {
-                return `const ${namespaceImport.replace('* as ', '')} = require('${moduleName}')`;
-              } else if (defaultImport) {
-                return `const ${defaultImport} = require('${moduleName}')`;
-              }
-              return match;
-            }
-          );
-          
-          // Handle export statements (basic support)
-          transformedCode = transformedCode.replace(/export\s+(?:default\s+)?/g, 'module.exports = ');
-          
-          // Always wrap in async function for ES6 module code to support top-level await
-          // Also return the last expression value if it exists
-          const lines = transformedCode.trim().split('\n');
-          const lastLine = lines[lines.length - 1].trim();
-          
-          // Check if last line is an expression (not a statement)
-          // Look for variable names or property accesses at the end
-          if (lastLine && !lastLine.endsWith(';') && !lastLine.startsWith('//') && 
-              !lastLine.match(/^(if|for|while|function|class|const|let|var|return|import|export)/) &&
-              (lastLine.match(/^[a-zA-Z_$][\w$]*(\.[a-zA-Z_$][\w$]*)*$/) || 
-               lastLine.match(/^[a-zA-Z_$][\w$]*\[[^\]]+\]$/))) {
-            lines[lines.length - 1] = `return ${lastLine}`;
-          }
-          
-          transformedCode = `(async () => {\n${lines.join('\n')}\n})()`;
-          
-          const vm = new VM({
-            timeout: 30000, // Increased timeout for async operations
-            sandbox: {
-              console: {
-                log: (...args) => {
-                  broadcast({
-                    type: 'output',
-                    cellId,
-                    notebookId,
-                    output: args.map(arg => formatResult(arg)).join(' ') + '\n'
-                  });
-                },
-                error: (...args) => {
-                  broadcast({
-                    type: 'output',
-                    cellId,
-                    notebookId,
-                    output: args.map(arg => formatResult(arg)).join(' ') + '\n',
-                    isError: true
-                  });
-                }
-              },
-              require: customRequire,
-              module: { exports: {} },
-              exports: {},
-              __dirname: modulePath,
-              __filename: path.join(modulePath, 'cell.js'),
-              process: {
-                ...process,
-                cwd: () => modulePath
-              }
-            }
-          });
-          
-          const result = vm.run(transformedCode);
-          const executionTime = Date.now() - startTime;
-          
-          // Handle promises (from async functions)
-          if (result && typeof result.then === 'function') {
-            result.then(asyncResult => {
-              res.json({
-                result: asyncResult !== undefined ? formatResult(asyncResult) : undefined,
-                executionTime
-              });
-            }).catch(error => {
-              res.json({
-                error: error.message,
-                executionTime
-              });
-            });
-          } else {
-            res.json({
-              result: result !== undefined ? formatResult(result) : undefined,
-              executionTime
-            });
-          }
-        } catch (error) {
-          res.json({
-            error: error.message,
-            executionTime: Date.now() - startTime
-          });
-        }
-      } else {
-        // Regular CommonJS code
-        let codeToRun = code;
+      try {
+        // Execute code with kernel
+        const result = await kernel.execute(code, cellId);
         
-        // Check for top-level await in CommonJS code
-        const hasAwait = /\bawait\b/.test(code);
-        if (hasAwait) {
-          // Check if it's already in an async context
-          const isInAsyncContext = /async\s+function|\basync\s*\(|\basync\s*\w+\s*=/.test(code);
-          if (!isInAsyncContext) {
-            // Add return for last expression if it exists
-            const lines = code.trim().split('\n');
-            const lastLine = lines[lines.length - 1].trim();
-            
-            // Check if last line is an expression (not a statement)
-            // Look for variable names or property accesses at the end
-            if (lastLine && !lastLine.endsWith(';') && !lastLine.startsWith('//') && 
-                !lastLine.match(/^(if|for|while|function|class|const|let|var|return|import|export)/) &&
-                (lastLine.match(/^[a-zA-Z_$][\w$]*(\.[a-zA-Z_$][\w$]*)*$/) || 
-                 lastLine.match(/^[a-zA-Z_$][\w$]*\[[^\]]+\]$/))) {
-              lines[lines.length - 1] = `return ${lastLine}`;
-            }
-            
-            codeToRun = `(async () => {\n${lines.join('\n')}\n})()`;
-          }
-        } else {
-          // For sync code, also handle last expression
-          const lines = code.trim().split('\n');
-          const lastLine = lines[lines.length - 1].trim();
-          
-          // Check if last line is an expression (not a statement)
-          if (lastLine && !lastLine.endsWith(';') && !lastLine.startsWith('//') && 
-              !lastLine.match(/^(if|for|while|function|class|const|let|var|return)/)) {
-            lines[lines.length - 1] = `${lastLine}`;
-            codeToRun = lines.join('\n');
-          }
-        }
-        
-        const vm = new VM({
-          timeout: 30000, // Increased timeout for async operations
-          sandbox: {
-            console: {
-              log: (...args) => {
-                broadcast({
-                  type: 'output',
-                  cellId,
-                  notebookId,
-                  output: args.map(arg => formatResult(arg)).join(' ') + '\n'
-                });
-              },
-              error: (...args) => {
-                broadcast({
-                  type: 'output',
-                  cellId,
-                  notebookId,
-                  output: args.map(arg => formatResult(arg)).join(' ') + '\n',
-                  isError: true
-                });
-              }
-            },
-            require: customRequire,
-            __dirname: modulePath,
-            __filename: path.join(modulePath, 'cell.js'),
-            process: {
-              ...process,
-              cwd: () => modulePath
-            }
-          }
+        // Send outputs via WebSocket
+        result.outputs.forEach(output => {
+          broadcast({
+            type: 'output',
+            cellId,
+            notebookId,
+            output: output.content,
+            isError: output.type === 'error'
+          });
         });
         
-        try {
-          const result = vm.run(codeToRun);
-          const executionTime = Date.now() - startTime;
-          
-          // Handle promises (from async functions)
-          if (result && typeof result.then === 'function') {
-            result.then(asyncResult => {
-              res.json({
-                result: asyncResult !== undefined ? formatResult(asyncResult) : undefined,
-                executionTime
-              });
-            }).catch(error => {
-              res.json({
-                error: error.message,
-                executionTime
-              });
-            });
-          } else {
-            res.json({
-              result: result !== undefined ? formatResult(result) : undefined,
-              executionTime
-            });
-          }
-        } catch (error) {
-          res.json({
-            error: error.message,
-            executionTime: Date.now() - startTime
+        // Send context info
+        if (result.context) {
+          broadcast({
+            type: 'context_update',
+            notebookId,
+            variables: result.context
           });
         }
+        
+        res.json({
+          result: result.result,
+          error: result.error,
+          executionTime: result.executionTime
+        });
+      } catch (error) {
+        res.json({
+          error: error.message,
+          executionTime: Date.now() - startTime
+        });
       }
     }
   } catch (error) {
